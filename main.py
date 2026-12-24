@@ -213,7 +213,7 @@ def chat_stream(data: ChatRequest):
         try:
             for token in gemini_stream(request_history):
                 full_reply.append(token)
-                yield f"data: {json.dumps({'text': token})}\\n\\n"
+                yield f"data: {json.dumps({'text': token})}\n\n"
 
             reply = "".join(full_reply).strip()
             if not reply:
@@ -222,13 +222,13 @@ def chat_stream(data: ChatRequest):
                 current = conversations.setdefault(data.session_id, [])
                 current.append({"role": "assistant", "content": reply})
                 conversations[data.session_id] = current[-40:]
-            yield "event: done\\ndata: {}\\n\\n"
+            yield "event: done\ndata: {}\n\n"
         except Exception as error:
             with conversations_lock:
                 current = conversations.get(data.session_id, [])
                 if current and current[-1] == {"role": "user", "content": message}:
                     current.pop()
-            yield f"event: error\\ndata: {json.dumps({'detail': str(error)})}\\n\\n"
+            yield f"event: error\ndata: {json.dumps({'detail': str(error)})}\n\n"
 
     return StreamingResponse(
         event_stream(),
