@@ -4,7 +4,6 @@ import threading
 import urllib.error
 import urllib.request
 from typing import Dict, List
-from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -12,12 +11,9 @@ from pydantic import BaseModel, Field
 
 
 APP_TITLE = "ChatbotX"
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-GEMINI_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    f"{GEMINI_MODEL}:generateContent"
-)
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 SYSTEM_PROMPT = (
     "You are ChatbotX, a helpful, clear, and friendly AI assistant. "
@@ -32,8 +28,8 @@ conversations_lock = threading.RLock()
 
 app = FastAPI(
     title="ChatbotX",
-    description="A minimal AI chatbot built with FastAPI and Python standard library.",
-    version="2.0.0",
+    description="A minimal AI chatbot built with FastAPI and Python standard library, powered by OpenRouter.",
+    version="3.0.0",
 )
 
 
@@ -47,66 +43,116 @@ class ChatResponse(BaseModel):
     reply: str
 
 
-def ask_gemini(history: List[dict]) -> str:
-    """Call Gemini's REST API using urllib; no Google SDK is needed."""
-    if not GEMINI_API_KEY:
-        raise HTTPException(
-            status_code=503,
-            detail="GEMINI_API_KEY is not configured. Add it to your environment and restart ChatbotX.",
+def openrouter_request(history: List[dict], stream: bool = False):
+    """Build an OpenRouter Chat Completions request using urllib only."""
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError(
+            "OPENROUTER_API_KEY is not configured. Set it in your terminal and restart ChatbotX."
         )
 
-    contents = []
-    for item in history[-20:]:
-        contents.append({
-            "role": "user" if item["role"] == "user" else "model",
-            "parts": [{"text": item["content"]}],
-        })
-
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages.extend(
+        {"role": item["role"], "content": item["content"]}
+        for item in history[-20:]
+    )
     payload = {
-        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-        "contents": contents,
-        "generationConfig": {
-            "temperature": 0.7,
-            "maxOutputTokens": 2048,
-        },
+        "model": OPENROUTER_MODEL,
+        "messages": messages,
+        "temperature": 0.7,
+        "max_tokens": 2048,
+        "stream": stream,
     }
-
     request = urllib.request.Request(
-        f"{GEMINI_URL}?key={GEMINI_API_KEY}",
+        OPENROUTER_URL,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+            "X-OpenRouter-Title": APP_TITLE,
+        },
         method="POST",
     )
+    return request
 
+
+def openrouter_error(error: urllib.error.HTTPError) -> str:
+    """Extract the provider's useful error message without exposing credentials."""
+    details = error.read().decode("utf-8", errors="replace")
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        parsed = json.loads(details)
+        return parsed.get("error", {}).get("message", details)
+    except (json.JSONDecodeError, AttributeError):
+        return details or f"OpenRouter request failed with HTTP {error.code}."
+
+
+def ask_openrouter(history: List[dict]) -> str:
+    request = openrouter_request(history)
+    try:
+        with urllib.request.urlopen(request, timeout=90) as response:
             result = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
-        try:
-            details = error.read().decode("utf-8")
-            parsed = json.loads(details)
-            message = parsed.get("error", {}).get("message", details)
-        except Exception:
-            message = f"Gemini request failed with HTTP {error.code}."
-        raise HTTPException(status_code=502, detail=message) from error
+        raise RuntimeError(
+            f"OpenRouter API HTTP {error.code}: {openrouter_error(error)}"
+        ) from error
     except urllib.error.URLError as error:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Could not reach Gemini: {error.reason}",
-        ) from error
+        raise RuntimeError(f"Could not reach OpenRouter: {error.reason}") from error
     except TimeoutError as error:
-        raise HTTPException(
-            status_code=504,
-            detail="Gemini request timed out. Please try again.",
-        ) from error
+        raise RuntimeError("OpenRouter request timed out. Please try again.") from error
 
     try:
-        return result["candidates"][0]["content"]["parts"][0]["text"].strip()
+        choice = result["choices"][0]
+        if choice.get("error"):
+            raise RuntimeError(choice["error"].get("message", "Model generation failed."))
+        content = choice["message"]["content"]
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") for part in content if isinstance(part, dict)
+            )
+        if not content:
+            raise RuntimeError("OpenRouter returned an empty response.")
+        return content.strip()
     except (KeyError, IndexError, TypeError) as error:
-        raise HTTPException(
-            status_code=502,
-            detail="Gemini returned an empty or unexpected response.",
+        api_error = result.get("error", {}).get("message")
+        raise RuntimeError(api_error or "OpenRouter returned an unexpected response.") from error
+
+
+def openrouter_stream(history: List[dict]):
+    """Yield text deltas from OpenRouter's Server-Sent Events response."""
+    request = openrouter_request(history, stream=True)
+    try:
+        with urllib.request.urlopen(request, timeout=90) as response:
+            for raw_line in response:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                if chunk.get("error"):
+                    raise RuntimeError(chunk["error"].get("message", "OpenRouter streaming failed."))
+                choices = chunk.get("choices", [])
+                if not choices:
+                    continue
+                delta = choices[0].get("delta", {})
+                content = delta.get("content", "")
+                if isinstance(content, str) and content:
+                    yield content
+                elif isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict) and part.get("text"):
+                            yield part["text"]
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(
+            f"OpenRouter API HTTP {error.code}: {openrouter_error(error)}"
         ) from error
+    except urllib.error.URLError as error:
+        raise RuntimeError(f"Could not reach OpenRouter: {error.reason}") from error
+    except TimeoutError as error:
+        raise RuntimeError("OpenRouter request timed out. Please try again.") from error
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -119,8 +165,9 @@ async def health():
     return {
         "status": "ok",
         "service": APP_TITLE,
-        "ai_configured": bool(GEMINI_API_KEY),
-        "model": GEMINI_MODEL,
+        "ai_configured": bool(OPENROUTER_API_KEY),
+        "provider": "OpenRouter",
+        "model": OPENROUTER_MODEL,
     }
 
 
@@ -136,14 +183,13 @@ async def chat(data: ChatRequest):
         request_history = [item.copy() for item in history]
 
     try:
-        reply = await __import__("asyncio").to_thread(ask_gemini, request_history)
-    except Exception:
-        # Do not leave a failed user turn in the conversation history.
+        reply = await __import__("asyncio").to_thread(ask_openrouter, request_history)
+    except Exception as error:
         with conversations_lock:
             current = conversations.get(data.session_id, [])
             if current and current[-1] == {"role": "user", "content": message}:
                 current.pop()
-        raise
+        raise HTTPException(status_code=502, detail=str(error)) from error
 
     with conversations_lock:
         history = conversations.setdefault(data.session_id, [])
@@ -151,49 +197,6 @@ async def chat(data: ChatRequest):
         conversations[data.session_id] = history[-40:]
 
     return ChatResponse(session_id=data.session_id, reply=reply)
-
-
-
-def gemini_stream(history: List[dict]):
-    """Yield text chunks from Gemini's streaming REST endpoint."""
-    if not GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY is not configured.")
-
-    contents = [
-        {
-            "role": "user" if item["role"] == "user" else "model",
-            "parts": [{"text": item["content"]}],
-        }
-        for item in history[-20:]
-    ]
-    payload = {
-        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-        "contents": contents,
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048},
-    }
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:streamGenerateContent?alt=sse&key={GEMINI_API_KEY}"
-    )
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=60) as response:
-        for raw_line in response:
-            line = raw_line.decode("utf-8").strip()
-            if not line.startswith("data:"):
-                continue
-            chunk = json.loads(line[5:].strip())
-            candidates = chunk.get("candidates", [])
-            if not candidates:
-                continue
-            parts = candidates[0].get("content", {}).get("parts", [])
-            for part in parts:
-                if part.get("text"):
-                    yield part["text"]
 
 
 @app.post("/api/chat/stream")
@@ -211,24 +214,24 @@ def chat_stream(data: ChatRequest):
     def event_stream():
         full_reply = []
         try:
-            for token in gemini_stream(request_history):
+            for token in openrouter_stream(request_history):
                 full_reply.append(token)
-                yield f"data: {json.dumps({'text': token})}\n\n"
+                yield f"data: {json.dumps({'text': token})}\\n\\n"
 
             reply = "".join(full_reply).strip()
             if not reply:
-                raise RuntimeError("Gemini returned an empty response.")
+                raise RuntimeError("OpenRouter returned an empty response.")
             with conversations_lock:
                 current = conversations.setdefault(data.session_id, [])
                 current.append({"role": "assistant", "content": reply})
                 conversations[data.session_id] = current[-40:]
-            yield "event: done\ndata: {}\n\n"
+            yield "event: done\\ndata: {}\\n\\n"
         except Exception as error:
             with conversations_lock:
                 current = conversations.get(data.session_id, [])
                 if current and current[-1] == {"role": "user", "content": message}:
                     current.pop()
-            yield f"event: error\ndata: {json.dumps({'detail': str(error)})}\n\n"
+            yield f"event: error\\ndata: {json.dumps({'detail': str(error)})}\\n\\n"
 
     return StreamingResponse(
         event_stream(),
