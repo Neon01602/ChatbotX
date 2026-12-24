@@ -77,7 +77,7 @@ Health check: http://127.0.0.1:8000/health
 |---|---|---|
 | GET | / | Chatbot web interface |
 | GET | /health | Application and AI configuration status |
-| POST | /api/chat | Send a message and receive an AI response |
+| POST | /api/chat | Send a message and receive an AI response |\n| POST | /api/chat/stream | Stream the AI response using Server-Sent Events |
 | GET | /api/history/{session_id} | Read in-memory chat history |
 | DELETE | /api/history/{session_id} | Clear a conversation |
 
