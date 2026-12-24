@@ -354,15 +354,41 @@ HTML_PAGE = r"""
       send.disabled = true;
       const typing = addMessage("assistant", "ChatbotX is thinking...", "typing");
       try {
-        const response = await fetch("/api/chat", {
+        const response = await fetch("/api/chat/stream", {
           method:"POST",
           headers:{"Content-Type":"application/json"},
           body:JSON.stringify({session_id:sessionId,message})
         });
-        const data = await response.json();
-        typing.remove();
-        if (!response.ok) throw new Error(data.detail || "Something went wrong.");
-        addMessage("assistant", data.reply);
+        if (!response.ok) {
+          const errorData = await response.json();
+          throw new Error(errorData.detail || "Something went wrong.");
+        }
+        const bubble = typing.querySelector(".bubble");
+        bubble.textContent = "";
+        typing.classList.remove("typing");
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const {value, done} = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, {stream:true});
+          const events = buffer.split("\n\n");
+          buffer = events.pop();
+          for (const eventText of events) {
+            const dataLine = eventText.split("\n").find(line => line.startsWith("data:"));
+            if (!dataLine) continue;
+            const payload = JSON.parse(dataLine.slice(5).trim());
+            if (eventText.startsWith("event: error")) {
+              throw new Error(payload.detail || "AI response failed.");
+            }
+            if (payload.text) {
+              bubble.textContent += payload.text;
+              messages.scrollTop = messages.scrollHeight;
+            }
+          }
+        }
+        if (!bubble.textContent) throw new Error("The AI returned an empty response.");
       } catch (error) {
         typing.remove();
         addMessage("assistant", error.message, "error");
