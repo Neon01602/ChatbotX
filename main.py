@@ -7,7 +7,7 @@ from typing import Dict, List
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 
@@ -151,6 +151,90 @@ async def chat(data: ChatRequest):
         conversations[data.session_id] = history[-40:]
 
     return ChatResponse(session_id=data.session_id, reply=reply)
+
+
+
+def gemini_stream(history: List[dict]):
+    """Yield text chunks from Gemini's streaming REST endpoint."""
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+    contents = [
+        {
+            "role": "user" if item["role"] == "user" else "model",
+            "parts": [{"text": item["content"]}],
+        }
+        for item in history[-20:]
+    ]
+    payload = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": contents,
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048},
+    }
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:streamGenerateContent?alt=sse&key={GEMINI_API_KEY}"
+    )
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        for raw_line in response:
+            line = raw_line.decode("utf-8").strip()
+            if not line.startswith("data:"):
+                continue
+            chunk = json.loads(line[5:].strip())
+            candidates = chunk.get("candidates", [])
+            if not candidates:
+                continue
+            parts = candidates[0].get("content", {}).get("parts", [])
+            for part in parts:
+                if part.get("text"):
+                    yield part["text"]
+
+
+@app.post("/api/chat/stream")
+def chat_stream(data: ChatRequest):
+    """Stream the assistant response as Server-Sent Events."""
+    message = data.message.strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    with conversations_lock:
+        history = conversations.setdefault(data.session_id, [])
+        history.append({"role": "user", "content": message})
+        request_history = [item.copy() for item in history]
+
+    def event_stream():
+        full_reply = []
+        try:
+            for token in gemini_stream(request_history):
+                full_reply.append(token)
+                yield f"data: {json.dumps({'text': token})}\\n\\n"
+
+            reply = "".join(full_reply).strip()
+            if not reply:
+                raise RuntimeError("Gemini returned an empty response.")
+            with conversations_lock:
+                current = conversations.setdefault(data.session_id, [])
+                current.append({"role": "assistant", "content": reply})
+                conversations[data.session_id] = current[-40:]
+            yield "event: done\\ndata: {}\\n\\n"
+        except Exception as error:
+            with conversations_lock:
+                current = conversations.get(data.session_id, [])
+                if current and current[-1] == {"role": "user", "content": message}:
+                    current.pop()
+            yield f"event: error\\ndata: {json.dumps({'detail': str(error)})}\\n\\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/history/{session_id}")
