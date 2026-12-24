@@ -1,6 +1,6 @@
 # ChatbotX — FastAPI-only chatbot
 
-A small, self-contained chatbot built around **FastAPI**. It has a plain HTML/CSS/JavaScript interface served directly by FastAPI and calls Gemini through its HTTPS REST API using Python's standard library.
+A small, self-contained chatbot built around **FastAPI**. It has a plain HTML/CSS/JavaScript interface served directly by FastAPI and calls OpenRouter through its OpenAI-compatible HTTPS REST API using Python's standard library.
 
 ## Stack
 
@@ -9,7 +9,7 @@ A small, self-contained chatbot built around **FastAPI**. It has a plain HTML/CS
 - Python standard library for HTTP requests, JSON, UUIDs, threading, and in-memory chat storage
 - Plain HTML, CSS, and JavaScript for the interface
 
-No MongoDB, database, Google GenAI SDK, LangChain, frontend framework, or dotenv package is used.
+No MongoDB, database, OpenAI SDK, Google GenAI SDK, LangChain, frontend framework, or dotenv package is used.
 
 ## 1. Create and activate a virtual environment
 
@@ -33,31 +33,31 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-## 3. Configure Gemini
+## 3. Configure OpenRouter
 
-Create a Gemini API key at https://aistudio.google.com/apikey.
+Create an API key at https://openrouter.ai/keys.
 
-Set it in your terminal before starting the server.
+Set the key in your terminal before starting the server.
 
 Windows PowerShell:
 
 ```powershell
-$env:GEMINI_API_KEY="your_actual_api_key"
+$env:OPENROUTER_API_KEY="your_new_openrouter_key"
 ```
 
 macOS / Linux:
 
 ```bash
-export GEMINI_API_KEY="your_actual_api_key"
+export OPENROUTER_API_KEY="your_new_openrouter_key"
 ```
 
-Optional model override:
+The default model is `openrouter/free`. You can select another model from https://openrouter.ai/models by setting its exact model slug:
 
 ```powershell
-$env:GEMINI_MODEL="gemini-2.5-flash"
+$env:OPENROUTER_MODEL="openrouter/free"
 ```
 
-The application reads environment variables directly. It does not load a .env file.
+The application reads environment variables directly. It does not load a .env file. Never paste your key into source code, browser JavaScript, or GitHub.
 
 ## 4. Run
 
@@ -77,22 +77,14 @@ Health check: http://127.0.0.1:8000/health
 |---|---|---|
 | GET | / | Chatbot web interface |
 | GET | /health | Application and AI configuration status |
-| POST | /api/chat | Send a message and receive an AI response |\n| POST | /api/chat/stream | Stream the AI response using Server-Sent Events |
+| POST | /api/chat | Send a message and receive an AI response |
+| POST | /api/chat/stream | Stream the AI response using Server-Sent Events |
 | GET | /api/history/{session_id} | Read in-memory chat history |
 | DELETE | /api/history/{session_id} | Clear a conversation |
-
-Example request:
-
-```json
-{
-  "session_id": "demo-session",
-  "message": "Explain FastAPI in simple terms"
-}
-```
 
 ## Important notes
 
 - Chat history is stored in server memory and is lost when the process restarts.
 - This is a lightweight local/demo implementation, not a multi-user production deployment.
-- Keep the Gemini API key on the server. Never put it in browser JavaScript or commit a real key.
+- OpenRouter model availability, free-tier limits, and pricing depend on the selected model and your account.
 - For production, add authentication, rate limiting, persistent storage, and per-user session ownership.
